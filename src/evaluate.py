@@ -78,15 +78,29 @@ def regression_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> dict:
 
 
 def arima_walk_forward(train_series: np.ndarray, eval_series: np.ndarray, order=(2, 0, 1)) -> np.ndarray:
-    """True one-step-ahead walk-forward: fit once, then update state
-    (without re-estimating parameters) as each true value is revealed."""
-    try:
-        fitted = ARIMA(train_series, order=order).fit()
-    except Exception:
-        # a small number of tickers/transforms produce a near-degenerate
-        # series ARIMA(2,0,1) cannot fit; fall back to a simpler order
-        # rather than crashing the app
-        fitted = ARIMA(train_series, order=(1, 0, 0)).fit()
+    """Rolling one-step-ahead forecast (fit once, then append each realized
+    value without re-estimating parameters as it is revealed; this is a
+    forecasting exercise, not the econometric walk-forward that refits at
+    every step).
+
+    The preferred order is fit first; near-degenerate series that fail to
+    fit it are retried against progressively simpler models until one fits,
+    rather than crashing the app.
+    """
+    fallback_orders = [(1, 0, 0), (0, 0, 1), (1, 0, 1)]
+    fitted = None
+    trials = [order] + [o for o in fallback_orders if o != order]
+    for candidate in trials:
+        try:
+            fitted = ARIMA(train_series, order=candidate).fit()
+            break
+        except Exception:
+            continue
+    if fitted is None:
+        raise ValueError(
+            "ARIMA could not be fit at any tested order on this (near-degenerate) "
+            "return series."
+        )
     preds = []
     for true_val in eval_series:
         forecast = fitted.forecast(steps=1)

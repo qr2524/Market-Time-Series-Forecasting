@@ -11,6 +11,7 @@ import os
 import sys
 import time
 from datetime import date, timedelta
+from math import comb
 
 import numpy as np
 import pandas as pd
@@ -184,6 +185,48 @@ def state_dict_to_numpy(model):
     return {k: v.detach().cpu().numpy() for k, v in model.state_dict().items()}
 
 
+def integrate_difference(z, prior_returns, d):
+    """Recover single-period returns from a differenced target series.
+
+    The pipeline's target is ``y = Δ^d r`` (d-fold first difference of the
+    per-bar return). The models therefore score/predict ``y``, not the returns
+    themselves; inverting it is what turns those into economically meaningful
+    "returns" for the backtest and the implied-price forecast.
+
+    Binomial inversion of Δ^d r_t = Σ_{j=0..d} (-1)^j C(d,j) r_{t-j} gives
+        r_t = y_t + Σ_{j=1..d} (-1)^{j+1} C(d,j) r_{t-j}
+    which needs the d returns immediately preceding the segment (passed as
+    ``prior_returns``) so the reconstruction stays anchored to the real price
+    path instead of carrying arbitrary integration constants.
+
+    d=0 is the identity (y already is the return).
+    """
+    z = np.asarray(z, dtype=float)
+    r = np.empty(len(z))
+    tail = list(prior_returns[-d:]) if d else []
+    for t in range(len(z)):
+        val = float(z[t])
+        for j in range(1, d + 1):
+            val += float(comb(d, j)) * (-1.0) ** (j + 1) * tail[-j]
+        r[t] = val
+        tail.append(val)
+    return r
+
+
+def base_returns(raw_df, target_transform):
+    """Per-bar underlying returns from prices, aligned to raw_df rows."""
+    close = raw_df["Close"].reset_index(drop=True)
+    if target_transform == "log_return":
+        ret = np.log(close / close.shift(1)).values
+    else:
+        ret = (close / close.shift(1) - 1.0).values
+    out = pd.DataFrame({
+        "Date": raw_df["Date"].reset_index(drop=True),
+        "return": ret,
+    }).dropna().reset_index(drop=True)
+    return out
+
+
 def run_pipeline(cfg, progress_bar, status):
     """Execute fetch → features → train → baselines. Returns a serializable run dict."""
     import torch
@@ -214,6 +257,27 @@ def run_pipeline(cfg, progress_bar, status):
     X_train, y_train, _ = splits["train"]
     X_val, y_val, _ = splits["val"]
     X_test, y_test, d_test = splits["test"]
+
+    # recon_all[t] is the true single-period return backing feature row t
+    # (d=0 ⇒ identity). Feature row t reconstructs raw return at index
+    # (k0 + t), where k0 is the number of leading returns consumed by the
+    # transforms (returns + rolling features each drop leading rows before
+    # dropna). The d returns immediately before that index seed the inverse
+    # difference, so reconstructed returns track the real price level rather
+    # than an arbitrary integration constant.
+    returns_df = base_returns(raw_df, cfg["target_transform"])
+    ret_arr = returns_df["return"].values
+    d = cfg["diff_order"]
+    k0 = len(ret_arr) - len(feature_df)
+    prior = list(ret_arr[max(0, k0 - d): k0])
+    recon_all = []
+    for yt in feature_df["target"].values:
+        r_t = integrate_difference([yt], prior, d)[0]
+        recon_all.append(r_t)
+        prior = prior + [r_t]
+        prior = prior[-d:]
+    recon_all = np.asarray(recon_all, dtype=float)
+    test_start = window_data.n_train + window_data.n_val
 
     if len(X_train) < 20 or len(X_val) < 5 or len(X_test) < 5:
         raise ValueError(
@@ -256,6 +320,18 @@ def run_pipeline(cfg, progress_bar, status):
         "Naive": regression_metrics(y_test, naive_pred),
     }
 
+    # --- Invert targets into single-period returns for Forecast/Backtest tabs ---
+    # True returns backing the test segment, and the d returns just before it
+    # used to anchor the inverse-difference of predicted targets.
+    recon_test_true = recon_all[test_start: test_start + len(y_test)]
+    prior_true = recon_all[max(0, test_start - d): test_start]
+
+    def _to_returns(z_series, prior):
+        return integrate_difference(np.asarray(z_series, dtype=float), prior, d)
+
+    ret_test_true = recon_test_true
+    ret_pred_map = {k: _to_returns(v, prior_true) for k, v in pred_map.items()}
+
     arima_note = None
     if cfg["run_arima"]:
         status.write("Stage 4/4 — walk-forward ARIMA")
@@ -274,6 +350,8 @@ def run_pipeline(cfg, progress_bar, status):
     latest_window = window_data.latest_window()
     with torch.no_grad():
         next_pred = float(model(torch.from_numpy(latest_window).unsqueeze(0)).item())
+    # Invert the one-step differenced target into a single-period return.
+    next_return = integrate_difference([next_pred], recon_all[-d:], d)[0]
 
     progress_bar.progress(1.0, text="Complete")
     elapsed = time.perf_counter() - t0
@@ -311,6 +389,9 @@ def run_pipeline(cfg, progress_bar, status):
         "state_dict": state_dict_to_numpy(model),
         "latest_window": latest_window,
         "next_pred": next_pred,
+        "next_return": next_return,
+        "ret_test_true": np.asarray(ret_test_true),
+        "ret_pred_map": {k: np.asarray(v) for k, v in ret_pred_map.items()},
         "arima_note": arima_note,
         "seq_len": cfg["seq_len"],
     }
@@ -714,7 +795,9 @@ def tab_backtest(run):
                f"Cost = {config.TRANSACTION_COST_BPS} bps per turn.")
 
     choice = st.selectbox("Signal source", list(run["pred_map"].keys()), key="bt_choice")
-    bt = backtest(run["y_test"], run["pred_map"][choice], annualization_factor=ann)
+    ret_true = run.get("ret_test_true", run["y_test"])
+    ret_pred = run.get("ret_pred_map", run["pred_map"])[choice]
+    bt = backtest(ret_true, ret_pred, annualization_factor=ann)
 
     col1, col2, col3 = st.columns(3)
     col1.metric("Strategy total return", f"{bt['strategy']['total_return']:.1%}")
@@ -747,6 +830,11 @@ def tab_forecast(run):
     st.latex(r"\hat r_{T+1} = f_\theta(\mathbf{x}_{T-L+1:T})")
     st.latex(r"P_{T+1} = P_T e^{\hat r}\ \text{(log return)},\quad "
              r"P_{T+1} = P_T(1+\hat r)\ \text{(pct return)}")
+    st.markdown(
+        "_When differencing $d>0$, the network predicts $\\Delta^d r_{T+1}$; the "
+        "inverse difference is applied first so the implied price uses the true "
+        "single-period return $\\hat r_{T+1}$._"
+    )
     render_symbol_legend(["T", "L", r"f_\theta", r"\hat r_t", "P_t"])
 
     if run is None:
@@ -755,21 +843,21 @@ def tab_forecast(run):
 
     raw_df = run["raw_df"]
     cfg = run["cfg"]
-    pred_return = run["next_pred"]
+    next_return = run.get("next_return", run.get("next_pred"))
     last_close = float(raw_df["Close"].iloc[-1])
     last_date = pd.Timestamp(raw_df["Date"].iloc[-1])
 
     if cfg["target_transform"] == "log_return":
-        implied_price = last_close * float(np.exp(pred_return))
+        implied_price = last_close * float(np.exp(next_return))
     else:
-        implied_price = last_close * (1.0 + pred_return)
+        implied_price = last_close * (1.0 + next_return)
 
     col1, col2, col3 = st.columns(3)
     col1.metric("Latest date", str(last_date.date()))
     col1.metric("Latest close", f"{last_close:,.2f}")
     col2.metric(
         f"{run['model_choice']} forecast ({cfg['target_transform']})",
-        f"{pred_return:+.4f}",
+        f"{next_return:+.4f}",
     )
     col3.metric("Implied next price", f"{implied_price:,.2f}")
 

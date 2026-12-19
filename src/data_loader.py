@@ -119,7 +119,12 @@ def _download_range(ticker: str, start_date: str, end_date: str, interval: str) 
                 continue
         except Exception:
             continue
-        norm = _normalize_frame(raw)
+        try:
+            norm = _normalize_frame(raw)
+        except Exception:
+            # A normalization failure on one vendor frame should not abort the
+            # whole fetch; fall through to the next attempt / fallback path.
+            norm = pd.DataFrame()
         if not norm.empty:
             return norm
     return pd.DataFrame()
